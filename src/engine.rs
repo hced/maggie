@@ -525,7 +525,6 @@ const MINIMAP_CORNER_TICK: i32 = 7;
 /// Supersampling grid used to rasterize the rounded stroke evenly at corners.
 /// 8×8 = 64 sub-samples per pixel — enough for buttery-smooth corner arcs.
 const MINIMAP_MASK_SAMPLES: i32 = 8;
-const MINIMAP_PULSE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);
 const MINIMAP_CORNER_RADIUS: i32 = 8;
 
 fn minimap_layout(
@@ -573,23 +572,41 @@ fn minimap_outline_color(speed: f64) -> [u8; 3] {
     ]
 }
 
-/// Per-pixel color for the angular gradient scheme: a 45-degree angle
-/// gradient that slides along the outline over time. The hue rotates with
-/// the projection of the pixel position onto the 45° axis, offset by time.
-fn minimap_angular_gradient_color(x: i32, y: i32, w: f64, h: f64, speed: f64) -> [u8; 3] {
-    let t = outline_elapsed() * speed as f32;
-    let cos45 = std::f32::consts::FRAC_1_SQRT_2;
-    let sin45 = cos45;
-    // Project pixel onto the 45° axis, normalized to [0, 1] across the
-    // diagonal of the minimap, then offset by time to make it slide.
-    let proj = (x as f32 * cos45 + y as f32 * sin45)
-        / ((w as f32 + h as f32) * cos45).max(1.0);
-    let phase = (proj + t * 0.15) * std::f32::consts::TAU;
-    [
-        (127.5 + 127.5 * phase.sin()) as u8,
-        (127.5 + 127.5 * (phase + 2.094).sin()) as u8,
-        (127.5 + 127.5 * (phase + 4.188).sin()) as u8,
-    ]
+/// Resolution of the angular-gradient palette. The color along the 45° axis
+/// is fully determined by one phase value, so it is sampled once into this
+/// table. Evaluating three `sin()` calls per outline pixel per frame used to
+/// dominate the cost of a panning frame; a lookup is a few nanoseconds.
+const ANGULAR_GRADIENT_LUT: usize = 1024;
+
+/// The pre-computed cyclic hue ramp of the angular-gradient scheme, indexed
+/// by phase (0.0..1.0 mapped onto the table).
+fn angular_gradient_palette() -> &'static [[u8; 3]; ANGULAR_GRADIENT_LUT] {
+    use std::sync::OnceLock;
+    static PALETTE: OnceLock<Box<[[u8; 3]; ANGULAR_GRADIENT_LUT]>> = OnceLock::new();
+    PALETTE.get_or_init(|| {
+        let mut table = Box::new([[0u8; 3]; ANGULAR_GRADIENT_LUT]);
+        for (i, entry) in table.iter_mut().enumerate() {
+            let phase = (i as f32 / ANGULAR_GRADIENT_LUT as f32) * std::f32::consts::TAU;
+            *entry = [
+                (127.5 + 127.5 * phase.sin()) as u8,
+                (127.5 + 127.5 * (phase + 2.094).sin()) as u8,
+                (127.5 + 127.5 * (phase + 4.188).sin()) as u8,
+            ];
+        }
+        table
+    })
+}
+
+/// Color for the angular gradient scheme at one pixel: a 45-degree angle
+/// gradient that slides along the outline over time. `phase_offset` is the
+/// time-driven slide, `span` the minimap's diagonal term.
+fn minimap_angular_gradient_color(x: i32, y: i32, span: f32, phase_offset: f32) -> [u8; 3] {
+    // Project the pixel onto the 45° axis, normalized across the diagonal,
+    // then offset by time to make the gradient slide.
+    let proj = (x as f32 + y as f32) / span.max(1.0);
+    let phase = (proj + phase_offset).rem_euclid(1.0);
+    let index = ((phase * ANGULAR_GRADIENT_LUT as f32) as usize) % ANGULAR_GRADIENT_LUT;
+    angular_gradient_palette()[index]
 }
 
 /// Perimeter parameter (0.0..1.0) for a point near a rounded rectangle's
@@ -787,8 +804,12 @@ fn build_minimap_outline(
                         .copy_from_slice(&[c[0], c[1], c[2], stroke]);
                 }
                 MinimapOutlineScheme::AngularGradient => {
-                    let c =
-                        minimap_angular_gradient_color(x, y, w, h, speed);
+                    let c = minimap_angular_gradient_color(
+                        x,
+                        y,
+                        (buf_w + buf_h) as f32,
+                        (outline_elapsed() * speed as f32) * 0.15,
+                    );
                     out.data[i..i + 4]
                         .copy_from_slice(&[c[0], c[1], c[2], stroke]);
                 }
@@ -1160,6 +1181,13 @@ fn apply_outline_colors(
 ) -> RgbaBuffer {
     use crate::config::MinimapOutlineScheme;
     let mut out = RgbaBuffer::new(buf_w, buf_h);
+    // Per-frame constants, hoisted out of the pixel loop: the gradient color
+    // (a single color for the whole stroke) and the angular gradient's
+    // time-driven phase slide.
+    let uniform_color = matches!(scheme, MinimapOutlineScheme::Gradient)
+        .then(|| minimap_outline_color(speed));
+    let angular_phase = (outline_elapsed() * speed as f32) * 0.15;
+    let span = buf_w as f32 + buf_h as f32;
     for (i, &stroke) in coverage.iter().enumerate() {
         if stroke == 0 {
             continue;
@@ -1167,30 +1195,20 @@ fn apply_outline_colors(
         let pi = i * 4;
         let x = (i as i32) % buf_w;
         let y = (i as i32) / buf_w;
-        match scheme {
-            MinimapOutlineScheme::Gradient => {
-                let c = minimap_outline_color(speed);
-                out.data[pi..pi + 4]
-                    .copy_from_slice(&[c[0], c[1], c[2], stroke]);
-            }
+        let c = match scheme {
+            MinimapOutlineScheme::Gradient => uniform_color.unwrap_or([0, 0, 0]),
             MinimapOutlineScheme::AngularGradient => {
-                let c = minimap_angular_gradient_color(x, y, buf_w as f64, buf_h as f64, speed);
-                out.data[pi..pi + 4]
-                    .copy_from_slice(&[c[0], c[1], c[2], stroke]);
+                minimap_angular_gradient_color(x, y, span, angular_phase)
             }
             MinimapOutlineScheme::MarchingAnts => {
-                let on_dash = marching_ants_on_dash(x, y, buf_w as f64, buf_h as f64, speed);
-                let (lr, lg, lb) = (192u8, 192u8, 192u8);
-                let (dr, dg, db) = (48u8, 48u8, 48u8);
-                let (cr, cg, cb) = if on_dash {
-                    (lr, lg, lb)
+                if marching_ants_on_dash(x, y, buf_w as f64, buf_h as f64, speed) {
+                    [192, 192, 192]
                 } else {
-                    (dr, dg, db)
-                };
-                out.data[pi..pi + 4]
-                    .copy_from_slice(&[cr, cg, cb, stroke]);
+                    [48, 48, 48]
+                }
             }
-        }
+        };
+        out.data[pi..pi + 4].copy_from_slice(&[c[0], c[1], c[2], stroke]);
     }
     out
 }
@@ -2115,6 +2133,21 @@ impl LayerShellHandler for MagnifierWindow {
             self.layer.set_size(w, h);
         }
 
+        // KDE: KWin hands the frame back over D-Bus, synchronously. Start that
+        // capture before the (slower) GPU initialisation below and collect it
+        // afterwards, so launch waits for the slower of the two, not both.
+        #[cfg(target_os = "linux")]
+        let pending_capture = if self.first_configure && self.screencast_manager.is_none() {
+            let output_name = self.output_name();
+            Some(std::thread::spawn(move || {
+                crate::platform::kwin::capture_frame(output_name.as_deref())
+            }))
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "linux"))]
+        let pending_capture: Option<std::thread::JoinHandle<anyhow::Result<RgbaBuffer>>> = None;
+
         self.ensure_gpu(conn);
 
         if let (Some(gpu), Some(backend)) = (&mut self.gpu, &mut self.gles2_backend) {
@@ -2144,7 +2177,7 @@ impl LayerShellHandler for MagnifierWindow {
             let started = if self.screencast_manager.is_some() {
                 self.request_screencopy(qh)
             } else {
-                self.capture_kwin_fallback(qh)
+                self.finish_kwin_capture(pending_capture, qh)
             };
             if started {
                 self.first_configure = false;
@@ -2624,7 +2657,11 @@ impl PointerHandler for MagnifierWindow {
                         if (new_zoom - self.state.zoom).abs() > 1e-9 {
                             self.set_zoom(new_zoom, min_zoom);
                             tracing::info!("Wheel zoom set to {}", self.state.zoom);
-                            self.draw_frame(qh);
+                            // High-resolution wheels deliver many axis events
+                            // per detent; coalesce them through the same cap
+                            // as pointer motion instead of presenting a full
+                            // frame per event.
+                            self.request_motion_redraw(qh);
                         }
                     }
                 }
@@ -3182,22 +3219,36 @@ impl MagnifierWindow {
         true
     }
 
-    /// Capture the frozen frame on compositors that do not provide
-    /// `zwlr_screencopy`, through KWin's `org.kde.KWin.ScreenShot2` D-Bus
-    /// interface. Returns `true` once the capture is resolved: either a frame
-    /// was installed, or no backend worked and the black overlay keeps the
-    /// window visible (and quittable).
-    #[cfg(target_os = "linux")]
-    fn capture_kwin_fallback(&mut self, qh: &QueueHandle<Self>) -> bool {
-        let output_name = self
-            .current_output
+    /// The compositor's name for the output the surface is on (falling back to
+    /// the first known output), e.g. `eDP-1`.
+    fn output_name(&self) -> Option<String> {
+        self.current_output
             .clone()
             .or_else(|| self.output_state.outputs().next())
             .and_then(|output| self.output_state.info(&output))
-            .and_then(|info| info.name);
+            .and_then(|info| info.name)
+    }
 
+    /// Collect the KWin capture started before GPU initialisation (see the
+    /// configure handler), keeping launch latency at the slower of the two
+    /// rather than their sum, and install it. Returns `true` once the capture
+    /// is resolved: either a frame was installed, or no backend worked and the
+    /// black overlay keeps the window visible (and quittable).
+    #[cfg(target_os = "linux")]
+    fn finish_kwin_capture(
+        &mut self,
+        pending: Option<std::thread::JoinHandle<anyhow::Result<RgbaBuffer>>>,
+        qh: &QueueHandle<Self>,
+    ) -> bool {
+        let mut pending = pending;
         for attempt in 1..=3 {
-            match crate::platform::kwin::capture_frame(output_name.as_deref()) {
+            let result = match pending.take() {
+                Some(handle) => handle
+                    .join()
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("the capture thread panicked"))),
+                None => crate::platform::kwin::capture_frame(self.output_name().as_deref()),
+            };
+            match result {
                 Ok(buffer) => {
                     self.install_captured_frame(buffer);
                     return true;
@@ -3214,7 +3265,11 @@ impl MagnifierWindow {
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn capture_kwin_fallback(&mut self, _qh: &QueueHandle<Self>) -> bool {
+    fn finish_kwin_capture(
+        &mut self,
+        _pending: Option<std::thread::JoinHandle<anyhow::Result<RgbaBuffer>>>,
+        _qh: &QueueHandle<Self>,
+    ) -> bool {
         tracing::error!("No screen capture backend available on this platform");
         false
     }
@@ -3560,12 +3615,6 @@ impl MagnifierWindow {
     /// is unchanged).
     fn poll_timeout(&self) -> Option<std::time::Duration> {
         let mut best = self.repeat_poll_timeout();
-        // The outline pulse must continue while the minimap is visible even
-        // when the pointer is idle. A modest cadence keeps animation smooth
-        // without busy-spinning the event loop.
-        if self.minimap_visible {
-            best = Some(best.map_or(MINIMAP_PULSE_INTERVAL, |b| b.min(MINIMAP_PULSE_INTERVAL)));
-        }
         if self.redraw_pending {
             let wait = match self.last_draw_at {
                 None => std::time::Duration::ZERO,
@@ -5262,9 +5311,13 @@ pub fn run(initial_zoom: Option<f64>) -> anyhow::Result<()> {
         // fire it so the cursor snaps into grid alignment without needing a
         // further event.
         window.draw_frame_if_settle_due(&qh);
-        if window.minimap_visible {
-            window.draw_frame(&qh);
-        }
+        // Nothing else draws here: every frame is caused by a state change
+        // (motion, zoom, a mode change, the minimap marker moving). Drawing
+        // unconditionally would be worse than wasteful — each present makes
+        // the EGL swap chain request a frame callback and a display sync, and
+        // those replies wake this loop again, so a periodic forced redraw
+        // turns into a self-sustaining full-rate repaint storm that starves
+        // input. Idle now blocks in poll until a real event arrives.
     }
 
     Ok(())
