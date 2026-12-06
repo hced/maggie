@@ -13,10 +13,12 @@ set default-list := true
 
 build:
   cargo build --release --features wayland
+  @just stage-release
 
 # Build the cross-platform binary (winit + wgpu) — no Wayland dependencies
 build-xp:
   cargo build --release --bin maggie_xp --no-default-features
+  @just stage-release maggie_xp
 
 # Cross-compile for Windows from Linux (requires mingw-w64: apt install mingw-w64)
 build-windows:
@@ -26,10 +28,12 @@ build-windows:
 # but the binary only runs on identical-or-newer CPUs).
 build-native:
   RUSTFLAGS="-C target-cpu=native" cargo build --release
+  @just stage-release
 
 # Build for the widest compatibility (pre-x86-64-v3 CPUs, i.e. pre-2013 hardware).
 build-generic:
   RUSTFLAGS="-C target-cpu=x86-64" cargo build --release
+  @just stage-release
 
 run *args:
   cargo run --release -- $args
@@ -56,6 +60,13 @@ check:
 # =================================================================================================
 # Utility & Config
 # =================================================================================================
+
+# Copy a freshly built release binary into the git-ignored _release staging
+# directory, overwriting any previous build of the same name.
+stage-release binary=name:
+  @mkdir -p _release
+  @cp -f target/release/{{ binary }} _release/{{ binary }}
+  @echo "📦 Staged _release/{{ binary }}"
 
 install:
   cargo install --path . --force
