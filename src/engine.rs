@@ -1957,29 +1957,11 @@ impl smithay_client_toolkit::dispatch2::Dispatch2<ZwlrScreencopyFrameV1, Magnifi
                             convert_row(row, width, &mut data);
                         }
                     }
-                    state.captured = Some(CapturedFrame {
-                        buffer: RgbaBuffer {
-                            width: width as i32,
-                            height: height as i32,
-                            data,
-                        },
+                    state.install_captured_frame(RgbaBuffer {
+                        width: width as i32,
+                        height: height as i32,
+                        data,
                     });
-                    if let Some(gpu) = &mut state.gpu {
-                        gpu.upload_frame(&state.captured.as_ref().unwrap().buffer);
-                    }
-                    tracing::info!("Captured {}x{} frame", width, height);
-                    // The capture's dimensions define the fully-zoomed-out
-                    // view: clamp the current zoom up to the runtime minimum
-                    // (e.g. a default zoom of 0 % launches at the whole-screen
-                    // view, never below it).
-                    let min_zoom = state.runtime_min_zoom();
-                    if state.state.zoom < min_zoom {
-                        state.set_zoom(state.state.zoom, min_zoom);
-                    }
-                    // If the pointer already entered (recording its launch
-                    // position) before this first capture completed, apply
-                    // the launch centering now with the real scale.
-                    state.apply_launch_centering();
                 }
                 state.draw_frame(qh);
             }
@@ -2148,16 +2130,25 @@ impl LayerShellHandler for MagnifierWindow {
             .map_err(|e| tracing::warn!("Failed to resize shm pool: {e}"))
             .ok();
 
-        if self.first_configure && self.request_screencopy(qh) {
-            // Request the first capture immediately, before anything has been
-            // rendered: the frame appears as fast as possible after launch,
-            // contains no feedback of our own output, and — because the
-            // capture is requested with `overlay_cursor = 0` — no baked system
-            // cursor either. The view then centers exactly on the pointer's
-            // launch position when the pointer enters the surface. If the
-            // request could not be issued yet (no output known), keep
-            // `first_configure` set so the next configure retries it.
-            self.first_configure = false;
+        if self.first_configure {
+            // Capture immediately, before anything has been rendered: the
+            // frame appears as fast as possible after launch, contains no
+            // feedback of our own output, and — because the capture excludes
+            // the cursor — no baked system cursor either. The view then
+            // centers exactly on the pointer's launch position when the
+            // pointer enters the surface. Compositors without
+            // `zwlr_screencopy` (KWin) are captured synchronously over D-Bus
+            // instead. If the request could not be issued yet (no output
+            // known), keep `first_configure` set so the next configure
+            // retries it.
+            let started = if self.screencast_manager.is_some() {
+                self.request_screencopy(qh)
+            } else {
+                self.capture_kwin_fallback(qh)
+            };
+            if started {
+                self.first_configure = false;
+            }
         }
 
         if self.captured.is_some() {
@@ -3189,6 +3180,65 @@ impl MagnifierWindow {
         // copy of the system cursor, regardless of pointer focus or timing.
         let _frame = manager.capture_output(false as i32, &output, qh, ScreencastFrameData);
         true
+    }
+
+    /// Capture the frozen frame on compositors that do not provide
+    /// `zwlr_screencopy`, through KWin's `org.kde.KWin.ScreenShot2` D-Bus
+    /// interface. Returns `true` once the capture is resolved: either a frame
+    /// was installed, or no backend worked and the black overlay keeps the
+    /// window visible (and quittable).
+    #[cfg(target_os = "linux")]
+    fn capture_kwin_fallback(&mut self, qh: &QueueHandle<Self>) -> bool {
+        let output_name = self
+            .current_output
+            .clone()
+            .or_else(|| self.output_state.outputs().next())
+            .and_then(|output| self.output_state.info(&output))
+            .and_then(|info| info.name);
+
+        for attempt in 1..=3 {
+            match crate::platform::kwin::capture_frame(output_name.as_deref()) {
+                Ok(buffer) => {
+                    self.install_captured_frame(buffer);
+                    return true;
+                }
+                Err(e) => {
+                    tracing::warn!("KDE ScreenShot2 capture failed (attempt {attempt}/3): {e:#}")
+                }
+            }
+        }
+
+        tracing::error!("No usable screen capture backend, showing black overlay");
+        self.draw_black_overlay(qh);
+        true
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn capture_kwin_fallback(&mut self, _qh: &QueueHandle<Self>) -> bool {
+        tracing::error!("No screen capture backend available on this platform");
+        false
+    }
+
+    /// Store a completed capture — from either capture backend — and adapt the
+    /// view to it. The capture's dimensions define the fully-zoomed-out view,
+    /// so the zoom is clamped up to the runtime minimum (e.g. a default zoom
+    /// of 0 % launches at the whole-screen view, never below it), and when the
+    /// pointer entered (recording its launch position) before the capture
+    /// arrived, the launch centering is applied now with the real scale.
+    fn install_captured_frame(&mut self, buffer: RgbaBuffer) {
+        let (width, height) = (buffer.width, buffer.height);
+        self.captured = Some(CapturedFrame { buffer });
+        if let Some(gpu) = &mut self.gpu
+            && let Some(frame) = &self.captured
+        {
+            gpu.upload_frame(&frame.buffer);
+        }
+        tracing::info!("Captured {}x{} frame", width, height);
+        let min_zoom = self.runtime_min_zoom();
+        if self.state.zoom < min_zoom {
+            self.set_zoom(self.state.zoom, min_zoom);
+        }
+        self.apply_launch_centering();
     }
 
     /// The zoom at which the whole frozen capture fills the viewport — the
@@ -5176,6 +5226,8 @@ pub fn run(initial_zoom: Option<f64>) -> anyhow::Result<()> {
 
     if window.screencast_manager.is_some() {
         tracing::info!("Screencopy manager available");
+    } else {
+        tracing::info!("zwlr_screencopy unavailable; using KDE ScreenShot2 capture");
     }
 
     loop {

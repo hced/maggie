@@ -10,6 +10,10 @@
 pub mod wayland;
 pub mod wayland_backend;
 pub mod gles2;
+/// KWin's `org.kde.KWin.ScreenShot2` capture — used on compositors that do
+/// not provide `zwlr_screencopy`.
+#[cfg(target_os = "linux")]
+pub mod kwin;
 
 use crate::render::RgbaBuffer;
 
