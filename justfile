@@ -38,6 +38,12 @@ build-generic:
 run *args:
   cargo run --release -- $args
 
+# Pan/zoom performance bench: synthetic pointer motion through the real input
+# path at 1 kHz, reporting draw cadence, submit cost, input→photon latency
+# (compositor presentation timestamps) and the 1:1 tracking ratio.
+bench ms="3000" hz="1000":
+  MAGGIE_BENCH={{ms}} MAGGIE_BENCH_HZ={{hz}} cargo run --release --features wayland
+
 tests:
   cargo test --release
 

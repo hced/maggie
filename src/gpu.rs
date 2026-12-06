@@ -184,6 +184,9 @@ pub struct GpuRenderer {
     cursor_tex: GLuint,
     overlay_tex: GLuint,
     minimap_tex: GLuint,
+    /// The minimap's animated outline lives in its own texture so the base can
+    /// stay resident while only the outline (or neither) is re-uploaded.
+    minimap_outline_tex: GLuint,
     a_pos_loc: GLint,
     u_src_loc: GLint,
     u_rect_loc: GLint,
@@ -292,6 +295,7 @@ impl GpuRenderer {
         let mut cursor_tex = 0;
         let mut overlay_tex = 0;
         let mut minimap_tex = 0;
+        let mut minimap_outline_tex = 0;
         unsafe {
             gles2::GenVertexArraysOES(1, &mut vao);
             gles2::BindVertexArrayOES(vao);
@@ -405,6 +409,30 @@ impl GpuRenderer {
                 gles2::TEXTURE_WRAP_T,
                 gles2::CLAMP_TO_EDGE as GLint,
             );
+            // Minimap outline texture: the animated gradient stroke, kept in its
+            // own texture so re-uploading the outline never clobbers the base.
+            gles2::GenTextures(1, &mut minimap_outline_tex);
+            gles2::BindTexture(gles2::TEXTURE_2D, minimap_outline_tex);
+            gles2::TexParameteri(
+                gles2::TEXTURE_2D,
+                gles2::TEXTURE_MIN_FILTER,
+                gles2::LINEAR as GLint,
+            );
+            gles2::TexParameteri(
+                gles2::TEXTURE_2D,
+                gles2::TEXTURE_MAG_FILTER,
+                gles2::LINEAR as GLint,
+            );
+            gles2::TexParameteri(
+                gles2::TEXTURE_2D,
+                gles2::TEXTURE_WRAP_S,
+                gles2::CLAMP_TO_EDGE as GLint,
+            );
+            gles2::TexParameteri(
+                gles2::TEXTURE_2D,
+                gles2::TEXTURE_WRAP_T,
+                gles2::CLAMP_TO_EDGE as GLint,
+            );
             // Screenshot-mode overlay texture (selection scrim + border),
             // uploaded per frame only while Screenshot Mode is active.
             gles2::GenTextures(1, &mut overlay_tex);
@@ -451,6 +479,7 @@ impl GpuRenderer {
             cursor_tex,
             overlay_tex,
             minimap_tex,
+            minimap_outline_tex,
             a_pos_loc,
             u_src_loc,
             u_rect_loc,
@@ -608,6 +637,7 @@ impl GpuRenderer {
         upload_overlay: bool,
         upload_cursor: bool,
         minimap: Option<&OsdSprite>,
+        upload_minimap: bool,
         toolbar: Option<&OsdSprite>,
         overlay_uv_offset: (f32, f32),
         invert_cursor: bool,
@@ -907,17 +937,24 @@ impl GpuRenderer {
                 gles2::ActiveTexture(gles2::TEXTURE0);
                 gles2::BindTexture(gles2::TEXTURE_2D, self.minimap_tex);
                 gles2::UseProgram(self.sprite_program);
-                gles2::TexImage2D(
-                    gles2::TEXTURE_2D,
-                    0,
-                    gles2::RGBA as GLint,
-                    sprite.buffer.width,
-                    sprite.buffer.height,
-                    0,
-                    gles2::RGBA,
-                    gles2::UNSIGNED_BYTE,
-                    sprite.buffer.data.as_ptr() as *const GLvoid,
-                );
+                // The minimap's static base is re-uploaded only when it actually
+                // changed (`upload_minimap`), not on every pointer event: a
+                // full-buffer TexImage2D per frame forces the driver to
+                // serialize against the frame still being composited, which
+                // pushed every pan frame past the compositor's deadline.
+                if upload_minimap {
+                    gles2::TexImage2D(
+                        gles2::TEXTURE_2D,
+                        0,
+                        gles2::RGBA as GLint,
+                        sprite.buffer.width,
+                        sprite.buffer.height,
+                        0,
+                        gles2::RGBA,
+                        gles2::UNSIGNED_BYTE,
+                        sprite.buffer.data.as_ptr() as *const GLvoid,
+                    );
+                }
                 let x0 = sprite.x as GLfloat / self.width as GLfloat;
                 let y0 = sprite.y as GLfloat / self.height as GLfloat;
                 let x1 = (sprite.x + sprite.width) as GLfloat / self.width as GLfloat;
@@ -933,7 +970,10 @@ impl GpuRenderer {
                 gles2::Uniform4f(self.u_rect_loc, x0, y0, x1 - x0, y1 - y0);
                 gles2::DrawArrays(gles2::TRIANGLES, 0, 6);
                 if let Some(outline) = &sprite.outline {
-                    gles2::TexImage2D(gles2::TEXTURE_2D, 0, gles2::RGBA as GLint, outline.width, outline.height, 0, gles2::RGBA, gles2::UNSIGNED_BYTE, outline.data.as_ptr() as *const GLvoid);
+                    gles2::BindTexture(gles2::TEXTURE_2D, self.minimap_outline_tex);
+                    if upload_minimap {
+                        gles2::TexImage2D(gles2::TEXTURE_2D, 0, gles2::RGBA as GLint, outline.width, outline.height, 0, gles2::RGBA, gles2::UNSIGNED_BYTE, outline.data.as_ptr() as *const GLvoid);
+                    }
                     // The outline texture already contains the animated
                     // gradient color and antialiased alpha. Composite it as a
                     // normal colored overlay; no destination-color inversion.
@@ -996,6 +1036,7 @@ impl Drop for GpuRenderer {
             gles2::DeleteTextures(1, &self.osd_tex);
             gles2::DeleteTextures(1, &self.cursor_tex);
             gles2::DeleteTextures(1, &self.minimap_tex);
+            gles2::DeleteTextures(1, &self.minimap_outline_tex);
             gles2::DeleteProgram(self.program);
             gles2::DeleteProgram(self.sprite_program);
             gles2::DeleteProgram(self.overlay_program);

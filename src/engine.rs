@@ -44,6 +44,9 @@ use wayland_client::{Connection, QueueHandle};
 use wayland_protocols::wp::pointer_constraints::zv1::client::{
     zwp_confined_pointer_v1::ZwpConfinedPointerV1, zwp_pointer_constraints_v1::Lifetime,
 };
+use wayland_protocols::wp::presentation_time::client::{
+    wp_presentation::WpPresentation, wp_presentation_feedback::WpPresentationFeedback,
+};
 use wayland_protocols_wlr::screencopy::v1::client::{
     zwlr_screencopy_frame_v1::Flags, zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1,
     zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
@@ -148,6 +151,16 @@ fn clamp_to_capture_bounds(pos: (f64, f64), bounds: (f64, f64)) -> (f64, f64) {
 /// the cursor/OSD position while the user keeps pushing into the edge.
 const WALL_HOLD_EPS: f64 = 2.0;
 const WALL_HOLD_MARGIN_LOGICAL: f64 = 4.0;
+
+/// How far (capture px) the view may sit from the hand's content before the
+/// residual offset is healed. Pixel-locked panning quantizes the view to whole
+/// capture pixels, so a healthy view-vs-hand residual is always below one
+/// pixel; anything larger is a deliberate offset (hold-to-zoom locked one axis
+/// while the hand travelled, or a wall clamp). Healing only past this threshold
+/// keeps normal panning exactly 1:1 — a half-pixel threshold fired on the
+/// quantization itself and added up to one extra capture pixel of travel per
+/// correction, which made the view outrun the hand.
+const PAN_OFFSET_HEAL_EPS: f64 = 4.0;
 
 /// Non-magnetic edge-hold with **hysteresis** for one axis. It pins the view
 /// to the *capture edge* (0 on the low edge, `capture` on the high edge)
@@ -292,27 +305,59 @@ fn correct_toward_hand(view: (f64, f64), target: (f64, f64), bounds: (f64, f64))
 /// and frame callbacks proved unreliable as a repeat clock on niri.
 const NUDGE_REPEAT_DELAY_MS: u64 = 400;
 const NUDGE_REPEAT_INTERVAL_MS: u64 = 33;
-/// Minimum interval between redraws caused by pointer motion (8.33 ms ≈
-/// 120 Hz). Pointer events arrive at the libinput sample rate — up to
-/// ~1000 Hz for high-polling mice — and redrawing + presenting a full-screen
-/// frame for each one floods the compositor with commits. When other
-/// surfaces underneath also repaint (a web browser with hover effects,
-/// animations or video), the compositor's frame scheduling starves and the
-/// magnifier's panning visibly lags, whereas over an idle surface (e.g.
-/// Blender's viewport) there is no competition and it feels snappy. The
-/// display presents at 60–144 Hz anyway, so capping the redraw rate at a
-/// fraction of the event rate keeps panning just as smooth while cutting
-/// compositor load by an order of magnitude.
-const MOTION_REDRAW_INTERVAL: std::time::Duration = std::time::Duration::from_micros(8333);
-/// Whether a motion-driven redraw is due: always for the first draw (no
-/// previous draw), otherwise once [`MOTION_REDRAW_INTERVAL`] has elapsed
-/// since `last_draw_at`.
-fn motion_redraw_due(last_draw_at: Option<std::time::Instant>, now: std::time::Instant) -> bool {
-    match last_draw_at {
-        None => true,
-        Some(last) => now.duration_since(last) >= MOTION_REDRAW_INTERVAL,
+/// Floor on the spacing between two commits. Pacing itself is driven by the
+/// compositor's presentation reports (one commit per displayed frame, the
+/// lowest latency and exactly one commit per vblank — measured: 8.33 ms cadence
+/// with p95 8.5 ms on a 120 Hz panel); this only guards against a compositor
+/// that acknowledges presentation instantly, which would turn every pointer
+/// event back into a commit (a flood, and measured as visible rubber-banding).
+/// Measured from the presentation report of the previous frame, this is when a
+/// commit lands where the compositor can still display it at the next vblank.
+/// Swept on a 120 Hz panel (bench, 2.5 s each): 2.5 ms → 22.9 ms input→photon,
+/// 4.5 ms → 20.9 ms, 6 ms → 19.2 ms, 7 ms → 18.3 ms but 20% of commits
+/// discarded, 7.5 ms → 26 ms (missing the vblank by a hair), 8 ms → 26 ms and
+/// only ~74 draws/s. 6 ms is the lowest latency that still commits once per
+/// frame with essentially no waste.
+const MIN_COMMIT_GAP: std::time::Duration = std::time::Duration::from_micros(6000);
+
+/// Whether a frame may be committed `now`.
+///
+/// The gate is the previous frame's presentation report: until it arrives, the
+/// frame is still in the compositor's hands and any further commit would only
+/// supersede it (wasted work, and the discarded frames are exactly what made
+/// panning feel laggy). A compositor that never reports (or reports very late)
+/// must not stall input, so the gate expires after one frame interval.
+fn commit_ready(
+    last_commit: Option<std::time::Instant>,
+    presented_reported: bool,
+    frame_interval: std::time::Duration,
+    now: std::time::Instant,
+) -> bool {
+    let Some(last) = last_commit else {
+        return true;
+    };
+    let since = now.saturating_duration_since(last);
+    if !presented_reported && since < frame_interval {
+        return false;
     }
+    since >= MIN_COMMIT_GAP
 }
+
+/// Safety net for frame-callback pacing: if the compositor never delivers the
+/// next-frame callback (an occluded layer surface, or a compositor that simply
+/// does not send them), wait at most this long before drawing anyway.
+/// Comfortably longer than a frame at any refresh rate (25 ms ≈ 40 Hz), so it
+/// never races a callback that is merely late — it only covers one that will
+/// never arrive.
+const FRAME_CALLBACK_FALLBACK: std::time::Duration = std::time::Duration::from_millis(25);
+
+/// How often the minimap's GPU textures are refreshed (33 ms ≈ 30 Hz). The
+/// minimap is a static downscale plus a small marker that moves a fraction of
+/// its width per frame, but re-uploading the full texture on every pointer
+/// event forces the driver to serialize with the frame still being composited
+/// — measured: 60 fps / 16.4 ms event→photon with per-frame uploads versus
+/// 89 fps / 8.7 ms without them.
+const MINIMAP_UPLOAD_INTERVAL: std::time::Duration = std::time::Duration::from_millis(33);
 
 /// How long the pointer must be still before the frozen screen's sampling
 /// origin settles onto the cursor's lattice (see
@@ -1756,16 +1801,15 @@ pub struct MagnifierWindow {
     pub cursor_bake_capture_pos: Option<(f64, f64)>,    pub view_center: Option<(f64, f64)>,    /// Wall-clock time of the last pointer-motion event, driving the offset
     /// correction's time constant (only real motion corrects — never
     /// self-animated).
-    pub last_motion_at: Option<std::time::Instant>,    /// A motion-driven redraw was throttled and is waiting for the next
-    /// [`MOTION_REDRAW_INTERVAL`] deadline (see [`MagnifierWindow::request_motion_redraw`]).
+    pub last_motion_at: Option<std::time::Instant>,    /// A motion-driven redraw was coalesced and is waiting for the
+    /// presentation of the previous frame (see
+    /// [`MagnifierWindow::request_motion_redraw`]).
     pub redraw_pending: bool,    /// A settle redraw is pending: armed on pointer motion, fired once the
     /// pointer has been still for [`CURSOR_SETTLE_DELAY`], so the frozen
     /// screen's sampling origin snaps onto the cursor's lattice (see
     /// [`MagnifierWindow::draw_frame_if_settle_due`]). The cursor itself
     /// never moves.
-    pub settle_pending: bool,    /// When the last motion-driven redraw happened; used to cap the redraw
-    /// rate so high-frequency pointer events cannot flood the compositor.
-    pub last_draw_at: Option<std::time::Instant>,    pub animating: bool,    pub frame_callback: Option<wl_callback::WlCallback>,    pub width: u32,    pub height: u32,    pub current_output: Option<wl_output::WlOutput>,    pub pointer_seen: bool,    pub pointer_position_f: (f64, f64),    pub keyboard: Option<wl_keyboard::WlKeyboard>,    pub pointer: Option<wl_pointer::WlPointer>,    pub magnified_cursor: Option<crate::cursor::MagnifiedCursor>,    pub blank_cursor_surface: Option<wl_surface::WlSurface>,    pub cursor_pool: Option<SlotPool>,    /// The `zwp_pointer_constraints_v1` global (when the compositor provides
+    pub settle_pending: bool,    pub animating: bool,    pub frame_callback: Option<wl_callback::WlCallback>,    pub width: u32,    pub height: u32,    pub current_output: Option<wl_output::WlOutput>,    pub pointer_seen: bool,    pub pointer_position_f: (f64, f64),    pub keyboard: Option<wl_keyboard::WlKeyboard>,    pub pointer: Option<wl_pointer::WlPointer>,    pub magnified_cursor: Option<crate::cursor::MagnifiedCursor>,    pub blank_cursor_surface: Option<wl_surface::WlSurface>,    pub cursor_pool: Option<SlotPool>,    /// The `zwp_pointer_constraints_v1` global (when the compositor provides
     /// it). Used to confine the pointer to the layer surface so it can never
     /// leave into other surfaces (shell hot corners, panels) — the compositor
     /// then always keeps the blank cursor in effect and the OS cursor never
@@ -1873,7 +1917,108 @@ pub struct MagnifierWindow {
     pub overlay_gpu_uv_offset: (f32, f32),    /// The annotation version (count of annotations + drawing state) at
     /// which the overlay was last rendered. Used to detect when annotations
     /// have changed and the overlay needs re-rendering.
-    pub overlay_annotation_version: u64,}
+    pub overlay_annotation_version: u64,
+    /// `wp_presentation` (when the compositor provides it). Its feedback is the
+    /// frame-pacing signal and the source of true presentation timestamps.
+    pub presentation: Option<WpPresentation>,
+    /// The compositor's clock for presentation timestamps (normally
+    /// `CLOCK_MONOTONIC`, which is also `Instant`'s clock).
+    pub presentation_clock: Option<u32>,
+    /// Feedback objects for committed frames, oldest first, with the newest
+    /// pointer sample each frame contained (used by the pan bench to attribute
+    /// presentation timestamps). One per commit, so every frame is accounted
+    /// for as either presented or discarded.
+    pub presentation_feedback: Vec<(WpPresentationFeedback, Option<u64>)>,
+    /// The panel's frame interval (from the output's refresh rate): motion
+    /// redraws are never submitted faster than this.
+    pub frame_interval: std::time::Duration,
+    /// Instant of the last committed frame (see [`MIN_COMMIT_GAP`]).
+    pub last_commit_at: Option<std::time::Instant>,
+    /// Instant the last presentation report arrived; the spacing floor is
+    /// measured from here, so a commit lands right at the start of the frame
+    /// the compositor is about to compose.
+    pub presented_report_at: Option<std::time::Instant>,
+    /// A frame was committed for the current display frame and its
+    /// presentation has not been reported yet: no second commit until then, so
+    /// one pointer frame produces exactly one commit.
+    pub committed_since_vblank: bool,
+    /// `Instant` ↔ `CLOCK_MONOTONIC` anchor for compositor presentation
+    /// timestamps.
+    pub clock_anchor: (std::time::Instant, u64),
+
+    /// Vblank timestamp of the last presented frame (frame-interval
+    /// self-calibration).
+    pub last_presented_ns: Option<u64>,
+    /// When the minimap textures were last uploaded to the GPU, and at what
+    /// buffer size (a size change forces an upload regardless of the timer).
+    pub last_minimap_upload: Option<std::time::Instant>,
+    /// The minimap composite last uploaded, and the surface size it was built
+    /// for (a resize forces a rebuild).
+    pub minimap_sprite: Option<OsdSprite>,
+    pub minimap_built_size: Option<(u32, u32)>,
+    /// Whether a synthetic benchmark event is currently being injected (so the
+    /// real-input filter in `pointer_frame` lets it through).
+    pub injecting: bool,
+    /// Opt-in synthetic pan benchmark (`MAGGIE_BENCH`); `None` normally. See
+    /// [`crate::bench`].
+    pub bench: Option<crate::bench::PanBench>,
+}
+
+struct PresentationData;
+
+impl smithay_client_toolkit::dispatch2::Dispatch2<WpPresentation, MagnifierWindow>
+    for PresentationData
+{
+    fn event(
+        &self,
+        state: &mut MagnifierWindow,
+        _: &WpPresentation,
+        event: <WpPresentation as Proxy>::Event,
+        _: &Connection,
+        _: &QueueHandle<MagnifierWindow>,
+    ) {
+        use wayland_protocols::wp::presentation_time::client::wp_presentation::Event;
+        if let Event::ClockId { clk_id } = event {
+            state.presentation_clock = Some(clk_id);
+            tracing::info!("Presentation clock: {clk_id}");
+        }
+    }
+}
+
+struct PresentationFeedbackData;
+
+impl smithay_client_toolkit::dispatch2::Dispatch2<WpPresentationFeedback, MagnifierWindow>
+    for PresentationFeedbackData
+{
+    fn event(
+        &self,
+        state: &mut MagnifierWindow,
+        _: &WpPresentationFeedback,
+        event: <WpPresentationFeedback as Proxy>::Event,
+        _: &Connection,
+        qh: &QueueHandle<MagnifierWindow>,
+    ) {
+        use wayland_protocols::wp::presentation_time::client::wp_presentation_feedback::Event;
+        match event {
+            Event::Presented {
+                tv_sec_hi,
+                tv_sec_lo,
+                tv_nsec,
+                ..
+            } => {
+                let secs = ((tv_sec_hi as u64) << 32) | tv_sec_lo as u64;
+                let presented_ns = secs * 1_000_000_000 + tv_nsec as u64;
+                let sample = state.take_presentation_sample();
+                state.presentation_presented(presented_ns, sample, qh);
+            }
+            Event::Discarded => {
+                state.take_presentation_sample();
+                state.presentation_discarded();
+            }
+            _ => {}
+        }
+    }
+}
 
 struct ScreencastManagerData;
 
@@ -2057,7 +2202,13 @@ impl OutputHandler for MagnifierWindow {
     }
 
     fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
-    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn update_output(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: wl_output::WlOutput,
+    ) {
+    }
     fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
 }
 
@@ -2081,11 +2232,24 @@ impl CompositorHandler for MagnifierWindow {
     }
 
     fn frame(&mut self, _: &Connection, qh: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {
+        // The compositor is ready for the next frame: this is the pacing
+        // signal for motion-driven redraws (see `request_motion_redraw`).
+        self.frame_callback = None;
+        if let Some(bench) = &mut self.bench {
+            bench.on_frame_callback(std::time::Instant::now());
+        }
         // The Configuration window repaints continuously while it is open.
-        if self.animating || self.config_window.is_some() {
+        // Otherwise a surface frame callback only fires a draw when there is
+        // no presentation feedback to pace against (see
+        // `request_motion_redraw`).
+        if self.config_window.is_some()
+            || (self.presentation.is_none() && self.redraw_pending)
+        {
+            self.redraw_pending = false;
             self.draw_frame(qh);
         }
     }
+
 
     fn surface_enter(
         &mut self,
@@ -2247,6 +2411,11 @@ impl PointerHandler for MagnifierWindow {
         _: &wl_pointer::WlPointer,
         events: &[PointerEvent],
     ) {
+        // While the pan bench runs, the synthetic path is the only input: a
+        // real mouse event would inject a large jump into the measurement.
+        if self.bench.is_some() && !self.injecting {
+            return;
+        }
         for event in events {
             if &event.surface != self.layer.wl_surface() {
                 continue;
@@ -2508,7 +2677,7 @@ impl PointerHandler for MagnifierWindow {
                                     self.pointer_position_f.1 * sy,
                                 );
                                 let offset = (nx - hand.0, ny - hand.1);
-                                if offset.0.hypot(offset.1) > 0.5 {
+                                if offset.0.hypot(offset.1) > PAN_OFFSET_HEAL_EPS {
                                     let (rox, roy) =
                                         offset_correction_step(offset, dt, (dx, dy), (sx, sy));
                                     correct_toward_hand(
@@ -2706,6 +2875,11 @@ impl KeyboardHandler for MagnifierWindow {
         event: KeyEvent,
     ) {
         tracing::debug!("Key press: {:?}", event);
+
+        // The pan bench owns the app for its measurement window.
+        if self.bench.is_some() {
+            return;
+        }
 
         // Configuration window mode: forward keys to egui (typing, focus
         // navigation) instead of driving the magnifier.
@@ -3559,36 +3733,47 @@ impl MagnifierWindow {
         }
     }
 
-    /// Redraw in response to pointer motion, capped at
-    /// [`MOTION_REDRAW_INTERVAL`]: the first event of a burst draws
-    /// immediately (lowest latency), and any motion arriving within the
-    /// interval is coalesced into a single scheduled draw (fired by
-    /// [`MagnifierWindow::draw_frame_if_motion_pending`] when the loop wakes
-    /// on the deadline). State updates in the motion handler stay per-event
-    /// (cheap); only the full-frame draw + present is throttled.
+    /// Redraw in response to pointer motion, paced by the compositor.
+    ///
+    /// Pointer state is updated per event (cheap); only the full-frame draw +
+    /// present is coalesced. A frame callback is outstanding while a submitted
+    /// frame waits for the compositor, so while it is pending the newest state
+    /// is recorded and drawn exactly when the compositor signals it is ready
+    /// for the next frame ([`MagnifierWindow`]'s `frame` handler). This is the
+    /// lowest latency a Wayland client can achieve — one draw per compositor
+    /// frame, phase-locked to the display instead of beating against a fixed
+    /// timer — and it can never flood the compositor: at most one commit per
+    /// refresh, none while idle.
     fn request_motion_redraw(&mut self, qh: &QueueHandle<Self>) {
+        // Presentation-gated pacing: commit as soon as the previous frame's
+        // presentation report arrives, which is the freshest the compositor
+        // will accept content for the next vblank. Until then, coalesce the
+        // pointer state (see `can_commit`).
         let now = std::time::Instant::now();
-        if motion_redraw_due(self.last_draw_at, now) {
-            self.redraw_pending = false;
-            self.last_draw_at = Some(now);
-            self.draw_frame(qh);
-        } else {
+        if !self.can_commit(now) {
             self.redraw_pending = true;
+            if let Some(bench) = &mut self.bench {
+                bench.on_pending_wait();
+            }
+            return;
         }
+        self.redraw_pending = false;
+        self.draw_frame(qh);
     }
 
-    /// After a timed wait, redraw if a motion redraw was throttled while the
-    /// loop was blocked with no events to wake the normal dispatch path.
+    /// After a timed wait, commit pending motion if the pacing gate has opened
+    /// (see [`commit_ready`]). This is the normal panning path: pointer events
+    /// only set `redraw_pending`, and the frame goes out when the compositor
+    /// has finished with the previous one.
     fn draw_frame_if_motion_pending(&mut self, qh: &QueueHandle<Self>) {
         if !self.redraw_pending {
             return;
         }
-        let now = std::time::Instant::now();
-        if motion_redraw_due(self.last_draw_at, now) {
-            self.redraw_pending = false;
-            self.last_draw_at = Some(now);
-            self.draw_frame(qh);
+        if !self.can_commit(std::time::Instant::now()) {
+            return;
         }
+        self.redraw_pending = false;
+        self.draw_frame(qh);
     }
 
     /// After a timed wait, redraw if the pointer has been still long enough
@@ -3610,19 +3795,36 @@ impl MagnifierWindow {
     }
 
     /// The poll bound for the event loop: the earliest of the nudge-repeat
-    /// deadline and the pending motion-redraw deadline. Returns `None` when
-    /// neither is pending, so the loop blocks indefinitely (idle behaviour
-    /// is unchanged).
+    /// deadline, the frame-callback fallback and the pan bench's next event.
+    /// Returns `None` when nothing is pending, so the loop blocks indefinitely
+    /// (idle behaviour is unchanged).
     fn poll_timeout(&self) -> Option<std::time::Duration> {
         let mut best = self.repeat_poll_timeout();
         if self.redraw_pending {
-            let wait = match self.last_draw_at {
-                None => std::time::Duration::ZERO,
-                Some(last) => {
-                    let elapsed = std::time::Instant::now().duration_since(last);
-                    MOTION_REDRAW_INTERVAL.saturating_sub(elapsed)
+            // Wake at the just-in-time commit deadline (shortly before the
+            // next vblank), never later than the fallback bound.
+            let wait = if self.committed_since_vblank {
+                // Waiting for this frame's presentation report; the report
+                // wakes the loop itself, so this bound only covers one that
+                // never arrives.
+                self.frame_interval.min(FRAME_CALLBACK_FALLBACK)
+            } else {
+                let now = std::time::Instant::now();
+                match self.commit_pace_reference() {
+                    None => std::time::Duration::ZERO,
+                    Some(reference) => {
+                        MIN_COMMIT_GAP.saturating_sub(now.saturating_duration_since(reference))
+                    }
                 }
+                .min(FRAME_CALLBACK_FALLBACK)
             };
+            best = Some(match best {
+                None => wait,
+                Some(b) => b.min(wait),
+            });
+        }
+        if let Some(bench) = &self.bench {
+            let wait = bench.time_until_next();
             best = Some(match best {
                 None => wait,
                 Some(b) => b.min(wait),
@@ -3946,7 +4148,112 @@ impl MagnifierWindow {
         lines
     }
 
+    /// Feed one synthetic pointer-motion event through the real pointer
+    /// handler. Used only by the opt-in pan bench, so the benchmark exercises
+    /// exactly the code a physical mouse drives.
+    fn inject_pointer_motion(
+        &mut self,
+        conn: &Connection,
+        qh: &QueueHandle<Self>,
+        position: (f64, f64),
+    ) {
+        let Some(pointer) = self.pointer.clone() else {
+            return;
+        };
+        let surface = self.layer.wl_surface().clone();
+        let event = PointerEvent {
+            surface,
+            position,
+            kind: PointerEventKind::Motion { time: 0 },
+        };
+        self.injecting = true;
+        self.pointer_frame(conn, qh, &pointer, std::slice::from_ref(&event));
+        self.injecting = false;
+    }
+
+    /// A committed frame was displayed: `presented_ns` is the vblank it landed
+    /// on (`0` when the compositor discarded the frame instead). The vblank is
+    /// the phase reference for commit pacing and for the frame-interval
+    /// calibration; the actual draw of queued motion happens on the
+    /// just-in-time deadline from the event loop.
+    fn presentation_presented(
+        &mut self,
+        presented_ns: u64,
+        sample: Option<u64>,
+        qh: &QueueHandle<Self>,
+    ) {
+        if presented_ns != 0 {
+            // Sanity-check that the timestamp is on our clock (`CLOCK_MONOTONIC`
+            // is both the compositor's and `Instant`'s clock on Linux).
+            let now_ns = self.now_mono_ns();
+            if presented_ns <= now_ns + 50_000_000 && presented_ns + 1_000_000_000 > now_ns {
+                // The gate for the next commit is this report; `last_commit_at`
+                // keeps the real commit instant so the flood floor measures
+                // the actual spacing between commits.
+                self.committed_since_vblank = false;
+                self.presented_report_at = Some(std::time::Instant::now());
+                self.last_presented_ns = Some(presented_ns);
+                if let Some(bench) = &mut self.bench {
+                    bench.on_presented(presented_ns, sample);
+                }
+            }
+        }
+        if self.config_window.is_some() {
+            self.draw_frame(qh);
+        }
+    }
+
+    /// Pop the oldest committed frame's sample (see `presentation_feedback`).
+    fn take_presentation_sample(&mut self) -> Option<u64> {
+        if self.presentation_feedback.is_empty() {
+            None
+        } else {
+            self.presentation_feedback.remove(0).1
+        }
+    }
+
+    /// The compositor discarded a committed frame (superseded before display).
+    fn presentation_discarded(&mut self) {
+        self.committed_since_vblank = false;
+        self.presented_report_at = Some(std::time::Instant::now());
+        if let Some(bench) = &mut self.bench {
+            bench.on_discarded();
+        }
+    }
+
+    /// Whether a new frame may be committed now: at most one commit per
+    /// display frame ([`commit_ready`]).
+    fn can_commit(&self, now: std::time::Instant) -> bool {
+        commit_ready(
+            self.commit_pace_reference(),
+            !self.committed_since_vblank,
+            self.frame_interval,
+            now,
+        )
+    }
+
+    /// The instant the commit spacing is measured from: the presentation report
+    /// of the previous frame when there is one (it is at the start of the frame
+    /// window), else the commit itself.
+    fn commit_pace_reference(&self) -> Option<std::time::Instant> {
+        match (self.last_commit_at, self.presented_report_at) {
+            (Some(committed), Some(reported)) => Some(committed.max(reported)),
+            (committed, reported) => committed.or(reported),
+        }
+    }
+
+    /// `CLOCK_MONOTONIC` now, on the same clock as the compositor's
+    /// presentation timestamps.
+    fn now_mono_ns(&self) -> u64 {
+        self.clock_anchor.1 + self.clock_anchor.0.elapsed().as_nanos() as u64
+    }
+
     fn request_frame_callback(&mut self, qh: &QueueHandle<Self>) {
+        // At most one outstanding request: a second one would only produce a
+        // redundant event (and, in the config window, a redraw storm).
+        if self.frame_callback.is_some() {
+            return;
+        }
         let surface = self.layer.wl_surface().clone();
         let callback = surface.clone().frame(qh, FrameCallbackData(surface));
         self.frame_callback = Some(callback);
@@ -4213,6 +4520,21 @@ impl MagnifierWindow {
     }
 
     fn draw_frame(&mut self, qh: &QueueHandle<Self>) {
+        // Benchmark instrumentation: time every drawn frame while the opt-in
+        // synthetic pan bench runs (one branch on `None` otherwise).
+        let bench_start = self.bench.as_ref().map(|_| std::time::Instant::now());
+        self.draw_frame_inner(qh);
+        let committed = std::time::Instant::now();
+        if self.captured.is_some() {
+            self.last_commit_at = Some(committed);
+            self.committed_since_vblank = true;
+        }
+        if let (Some(bench), Some(started)) = (self.bench.as_mut(), bench_start) {
+            bench.on_draw(started, started.elapsed(), self.view_center);
+        }
+    }
+
+    fn draw_frame_inner(&mut self, qh: &QueueHandle<Self>) {
         // Held WASD nudge keys repeat here (on the frame-callback cadence);
         // this runs before drawing so the selection reflects the latest
         // nudge. No-op unless a repeat deadline is due.
@@ -4235,6 +4557,24 @@ impl MagnifierWindow {
             // Keep repainting while the window is open (widgets, caret, ...).
             self.request_frame_callback(qh);
             return;
+        }
+
+        // Arm the compositor's next-frame callback with this commit (the
+        // fallback pacing signal) and, when available, presentation feedback
+        // (the real one — its `presented` event arrives at the vblank the
+        // frame lands on). Both must be requested *before* the commit.
+        self.request_frame_callback(qh);
+        let presentation = self.presentation.clone();
+        if let Some(presentation) = presentation {
+            let surface = self.layer.wl_surface().clone();
+            let sample = self.bench.as_ref().map(|bench| bench.newest_event_mono());
+            let feedback = presentation.feedback(&surface, qh, PresentationFeedbackData);
+            // A compositor that stops answering must not grow this without
+            // bound; the oldest unpresented samples are the least useful.
+            if self.presentation_feedback.len() >= 8 {
+                self.presentation_feedback.remove(0);
+            }
+            self.presentation_feedback.push((feedback, sample));
         }
 
         let Some(captured) = self.captured.as_ref() else {
@@ -4650,7 +4990,21 @@ impl MagnifierWindow {
             // per frame from the cached base while visible; the sprite rect
             // is in RENDER_SCALE surface coordinates, the buffer stays at
             // logical resolution (LINEAR-upscaled by the GPU).
-            let minimap = if self.minimap_visible {
+            // The minimap is rebuilt, re-uploaded and redrawn at a small
+            // fraction of the frame rate (see MINIMAP_UPLOAD_INTERVAL). Its
+            // content is a static downscale plus a marker that moves a fraction
+            // of its width per frame; doing this every pointer event cost a
+            // whole compositor frame (measured 60 fps / 16.4 ms event→photon
+            // versus 80 fps / 9.1 ms at 30 Hz). Between rebuilds the resident
+            // textures are reused and the pan frame touches no texture at all.
+            let minimap_due = self.minimap_visible
+                && (self.minimap_sprite.is_none()
+                    || self.minimap_built_size != Some((self.width, self.height))
+                    || self
+                        .last_minimap_upload
+                        .is_none_or(|at| at.elapsed() >= MINIMAP_UPLOAD_INTERVAL));
+            let upload_minimap = minimap_due;
+            if minimap_due {
                 let (sprite, base) = build_minimap_sprite(
                     &captured.buffer,
                     (center_x, center_y),
@@ -4669,10 +5023,14 @@ impl MagnifierWindow {
                     &mut self.minimap_masked_base,
                 );
                 self.minimap_base = base;
-                sprite
-            } else {
-                None
-            };
+                self.minimap_sprite = sprite;
+                self.minimap_built_size = Some((self.width, self.height));
+                self.last_minimap_upload = Some(std::time::Instant::now());
+            } else if !self.minimap_visible {
+                self.minimap_sprite = None;
+                self.last_minimap_upload = None;
+            }
+            let minimap = self.minimap_sprite.as_ref();
             if zoom > 0.0 {
                 // Pixel-locked panning: the view center is quantized to
                 // integer capture px (see `draw_frame`), so the sampling
@@ -4711,7 +5069,8 @@ impl MagnifierWindow {
                     overlay,
                     rebuild,
                     cursor_changed,
-                    minimap.as_ref(),
+                    minimap,
+                    upload_minimap,
                     toolbar_sprite.as_ref(),
                     self.overlay_gpu_uv_offset,
                     false, (0.0, 0.0), 0.0,
@@ -4733,7 +5092,8 @@ impl MagnifierWindow {
                     overlay,
                     rebuild,
                     cursor_changed,
-                    minimap.as_ref(),
+                    minimap,
+                    upload_minimap,
                     toolbar_sprite.as_ref(),
                     self.overlay_gpu_uv_offset,
                     false, (0.0, 0.0), 0.0,
@@ -5039,7 +5399,7 @@ impl MagnifierWindow {
     fn draw_black_overlay(&mut self, qh: &QueueHandle<Self>) {
         let gles2_backend_ref = self.gles2_backend.as_ref();
         if let Some(gpu) = &mut self.gpu {
-            gpu.draw(None, None, None, None, None, false, true, None, None, (0.0, 0.0), false, (0.0, 0.0), 0.0, None);
+            gpu.draw(None, None, None, None, None, false, true, None, false, None, (0.0, 0.0), false, (0.0, 0.0), 0.0, None);
             if let Some(backend) = gles2_backend_ref {
                 gpu.swap_buffers(backend);
             }
@@ -5110,6 +5470,7 @@ impl MagnifierWindow {
 pub fn run(initial_zoom: Option<f64>) -> anyhow::Result<()> {
     let config = crate::config::load_config()?;
     tracing::debug!("Config loaded");
+    let bench_config = crate::bench::BenchConfig::from_env();
 
     let conn = Connection::connect_to_env()
         .map_err(|e| anyhow::anyhow!("Cannot connect to Wayland display: {}", e))?;
@@ -5129,6 +5490,17 @@ pub fn run(initial_zoom: Option<f64>) -> anyhow::Result<()> {
     let screencast_manager = globals
         .bind::<ZwlrScreencopyManagerV1, _, _>(&qh, 1..=3, ScreencastManagerData)
         .ok();
+
+    // Presentation feedback: the compositor tells us when a committed frame is
+    // actually displayed. That is the only reliable frame-pacing signal (KWin
+    // acks `wl_surface.frame` immediately, before the frame is presented), and
+    // its timestamps make input → photon latency measurable.
+    let presentation = globals
+        .bind::<WpPresentation, _, _>(&qh, 1..=2, PresentationData)
+        .ok();
+    if presentation.is_none() {
+        tracing::warn!("wp_presentation unavailable; falling back to frame-callback pacing");
+    }
 
     // Pointer constraints (zwp_pointer_constraints_v1): confine the pointer
     // to the layer surface so it can never leave into other surfaces (shell
@@ -5172,7 +5544,7 @@ pub fn run(initial_zoom: Option<f64>) -> anyhow::Result<()> {
         config.screenshot_path.clone(),
         config.screenshot_filename_pattern.clone(),
     );
-    let minimap_on_launch = config.minimap_visible;
+    let minimap_on_launch = config.minimap_visible && std::env::var("MAGGIE_NO_MINIMAP").is_err();
     let mut state = MagnifierState::new(config, initial_zoom);
     // Temporary: force warning display with MAGGIE_SHOW_WARNING=1
     if std::env::var("MAGGIE_SHOW_WARNING").unwrap_or_default() == "1" {
@@ -5218,7 +5590,6 @@ pub fn run(initial_zoom: Option<f64>) -> anyhow::Result<()> {
         last_motion_at: None,
         redraw_pending: false,
         settle_pending: false,
-        last_draw_at: None,
         animating: false,
         frame_callback: None,
         width: 1920,
@@ -5266,6 +5637,20 @@ pub fn run(initial_zoom: Option<f64>) -> anyhow::Result<()> {
         overlay_rendered_center: None,
         overlay_gpu_uv_offset: (0.0, 0.0),
         overlay_annotation_version: 0,
+        presentation,
+        presentation_clock: None,
+        presentation_feedback: Vec::new(),
+        frame_interval: std::time::Duration::from_micros(8333),
+        last_commit_at: None,
+        presented_report_at: None,
+        committed_since_vblank: false,
+        clock_anchor: (std::time::Instant::now(), crate::bench::monotonic_ns()),
+        last_presented_ns: None,
+        last_minimap_upload: None,
+        minimap_sprite: None,
+        minimap_built_size: None,
+        injecting: false,
+        bench: None,
     };
 
     tracing::info!(
@@ -5281,8 +5666,45 @@ pub fn run(initial_zoom: Option<f64>) -> anyhow::Result<()> {
 
     loop {
         if window.exit {
-            tracing::info!("Exiting");
+            tracing::debug!(
+                "Exiting (frame interval {:?}, ~{:.1} Hz)",
+                window.frame_interval,
+                1.0 / window.frame_interval.as_secs_f64()
+            );
             break;
+        }
+        // Opt-in synthetic pan benchmark: start once the capture and the
+        // launch centering are in place, then feed its pointer path through
+        // the real pointer-event handler so the numbers describe exactly what
+        // a physical mouse drives.
+        if window.bench.is_none()
+            && let Some(cfg) = &bench_config
+            && window.captured.is_some()
+            && window.pointer_seen
+            && let Some(view) = window.view_center
+        {
+            let capture = window
+                .captured
+                .as_ref()
+                .map(|c| (c.buffer.width as f64, c.buffer.height as f64))
+                .unwrap_or_default();
+            window.bench = Some(crate::bench::PanBench::new(
+                std::time::Instant::now(),
+                cfg,
+                (window.width as f64, window.height as f64),
+                capture,
+                window.state.zoom,
+                window.pointer_position_f,
+                view,
+                window.capture_scale(),
+                1000.0 / window.frame_interval.as_secs_f64(),
+            ));
+            tracing::info!("pan bench started ({} ms)", cfg.duration.as_millis());
+        }
+        if let Some(batch) = window.bench.as_mut().map(|b| b.pump(std::time::Instant::now())) {
+            for position in batch {
+                window.inject_pointer_motion(&conn, &qh, position);
+            }
         }
         // Block on the display, dispatching as events arrive (pointer motion,
         // capture Ready, frame callbacks) — but never longer than until the
@@ -5311,6 +5733,17 @@ pub fn run(initial_zoom: Option<f64>) -> anyhow::Result<()> {
         // fire it so the cursor snaps into grid alignment without needing a
         // further event.
         window.draw_frame_if_settle_due(&qh);
+        // Pan bench: report the measurements and quit once the window is over.
+        if window
+            .bench
+            .as_ref()
+            .is_some_and(|b| b.finished(std::time::Instant::now()))
+        {
+            if let Some(bench) = window.bench.take() {
+                tracing::info!("{}", bench.report());
+            }
+            window.exit = true;
+        }
         // Nothing else draws here: every frame is caused by a state change
         // (motion, zoom, a mode change, the minimap marker moving). Drawing
         // unconditionally would be worse than wasteful — each present makes
@@ -5387,21 +5820,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn motion_redraw_due_caps_the_cadence() {
+    fn commits_wait_for_the_presented_frame() {
         use std::time::{Duration, Instant};
         let t0 = Instant::now();
-        // First motion after any draw is always due (lowest latency).
-        assert!(motion_redraw_due(None, t0));
-        // Motion right after a draw is throttled (coalesced).
-        assert!(!motion_redraw_due(Some(t0), t0 + Duration::from_millis(1)));
-        // Just before the interval it is still throttled...
-        assert!(!motion_redraw_due(
+        let interval = Duration::from_micros(8333);
+        // Nothing committed yet: the first frame of a burst goes out at once.
+        assert!(commit_ready(None, true, interval, t0));
+        // Committed, report not in yet: coalesce, however many events arrive.
+        for us in [100, 1_000, 4_000, 8_000] {
+            assert!(!commit_ready(
+                Some(t0),
+                false,
+                interval,
+                t0 + Duration::from_micros(us)
+            ));
+        }
+        // Report arrived: the next frame may go out, subject to the floor that
+        // keeps an instantly-reporting compositor from flooding.
+        assert!(!commit_ready(
             Some(t0),
-            t0 + MOTION_REDRAW_INTERVAL - Duration::from_micros(1)
+            true,
+            interval,
+            t0 + Duration::from_micros(1_000)
         ));
-        // ...and at the interval boundary it is due again.
-        assert!(motion_redraw_due(Some(t0), t0 + MOTION_REDRAW_INTERVAL));
-        assert!(motion_redraw_due(Some(t0), t0 + Duration::from_millis(50)));
+        assert!(commit_ready(
+            Some(t0),
+            true,
+            interval,
+            t0 + MIN_COMMIT_GAP
+        ));
+        assert!(commit_ready(
+            Some(t0),
+            true,
+            interval,
+            t0 + Duration::from_millis(50)
+        ));
+        // A compositor that never reports must not stall input: after a frame
+        // interval the gate opens anyway.
+        assert!(commit_ready(Some(t0), false, interval, t0 + interval));
     }
 
     #[test]

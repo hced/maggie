@@ -98,6 +98,8 @@ Maggie is a single-binary Wayland client built on `wayland-client` + `smithay-cl
 - **Lazy GPU init** — the `wl_egl_window` is created at the first configure, when the real output size is known, so the very first presented buffer is already fullscreen. EGL is loaded dynamically (`khronos-egl`); GLES2 bindings are generated at build time by `gl_generator`.
 - **Swap interval 0** — frame redraws never block the event loop, so input works during panning animations.
 - **Event-driven input** — pointer motion at sub-pixel precision, wheel deltas, and keyboard events are handled in a `blocking_dispatch` loop; panning animations are driven by `wl_surface` frame callbacks.
+- **Presentation-gated redraws** — pointer state updates per event, but a frame is committed at most once per displayed frame, gated on the compositor's `wp_presentation_feedback` report for the previous frame (`commit_ready` in `src/engine.rs`). That is the earliest the compositor will accept content for the next vblank, so panning stays 1:1 with the mouse without flooding the compositor with commits (which is what made it feel laggy).
+- **Built-in pan bench** — `just bench` (or `MAGGIE_BENCH=<ms>`) injects synthetic motion through the real input path and reports cadence, submit cost, input→photon latency from compositor timestamps, the 1:1 tracking ratio and a PASS/FAIL verdict.
 
 ### Module breakdown
 

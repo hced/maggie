@@ -16,6 +16,8 @@ pub mod xp;
 
 // Wayland-specific modules (only when wayland feature is enabled)
 #[cfg(feature = "wayland")]
+pub mod bench;
+#[cfg(feature = "wayland")]
 pub mod capture;
 #[cfg(feature = "wayland")]
 pub mod config_window;
